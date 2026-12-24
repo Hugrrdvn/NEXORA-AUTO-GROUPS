@@ -7,39 +7,43 @@ import urllib.error
 
 from datetime import datetime, timezone
 from pathlib import Path
-from urllib.parse import urlparse
 
 API_URL = "https://api.langsearch.com/v1/web-search"
 
 INPUT_FILE = Path("groups.json")
 REPORT_FILE = Path("report.json")
 
+MAX_NEW_PER_RUN = 4
+RESULTS_PER_QUERY = 10
+REQUEST_DELAY = 1.2
+
 INVITE_PATTERN = re.compile(
-    r"https?://chat\.whatsapp\.com/[A-Za-z0-9]{10,}"
+    r"https?://chat\.whatsapp\.com/[A-Za-z0-9]{10,}",
+    re.IGNORECASE
 )
 
 CATEGORIES = {
     "كرة القدم": [
-        "روابط مجموعات واتساب كرة القدم العربية",
-        "جروبات واتساب مشجعي كرة القدم العرب",
+        "مجموعات واتساب كرة القدم العربية",
+        "جروبات مشجعي كرة القدم العرب واتساب",
     ],
     "الدردشة العربية": [
-        "روابط مجموعات واتساب دردشة عربية عامة",
+        "مجموعات واتساب دردشة عربية",
     ],
     "الألعاب": [
-        "روابط مجموعات واتساب ألعاب عربية",
+        "مجموعات واتساب ألعاب عربية",
     ],
     "التقنية": [
-        "روابط مجموعات واتساب التقنية العربية",
+        "مجموعات واتساب التقنية العربية",
     ],
     "الأخبار": [
-        "روابط مجموعات واتساب أخبار عربية",
+        "مجموعات واتساب أخبار عربية",
     ],
     "التعليم": [
-        "روابط مجموعات واتساب تعليمية عربية",
+        "مجموعات واتساب تعليمية عربية",
     ],
     "التجارة": [
-        "روابط مجموعات واتساب التجارة العربية",
+        "مجموعات واتساب تجارة عربية",
     ],
 }
 
@@ -50,20 +54,21 @@ def now():
 
 def load_groups():
     if not INPUT_FILE.exists():
-        INPUT_FILE.write_text(
-            "[]",
-            encoding="utf-8"
-        )
+        save_json(INPUT_FILE, [])
 
     try:
         data = json.loads(
             INPUT_FILE.read_text(encoding="utf-8")
         )
-    except Exception:
-        raise SystemExit("ملف groups.json غير صالح")
+    except Exception as error:
+        raise SystemExit(
+            f"خطأ في قراءة groups.json: {type(error).__name__}"
+        )
 
     if not isinstance(data, list):
-        raise SystemExit("محتوى groups.json يجب أن يكون قائمة")
+        raise SystemExit(
+            "يجب أن يكون محتوى groups.json قائمة"
+        )
 
     return data
 
@@ -79,20 +84,20 @@ def save_json(path, data):
     )
 
 
-def langsearch(query):
+def search_web(query):
     api_key = os.environ.get("LANGSEARCH_API_KEY")
 
     if not api_key:
         raise RuntimeError(
-            "لم يتم العثور على LANGSEARCH_API_KEY"
+            "LANGSEARCH_API_KEY غير موجود في إعدادات التشغيل"
         )
 
     body = {
         "query": query,
-        "count": 10,
+        "count": RESULTS_PER_QUERY,
         "contents": {
             "text": {
-                "maxCharacters": 3000
+                "maxCharacters": 2500
             }
         },
         "freshness": "noLimit"
@@ -112,41 +117,53 @@ def langsearch(query):
         request,
         timeout=40
     ) as response:
+
         payload = json.loads(
             response.read().decode("utf-8")
         )
 
-    if str(payload.get("code")) != "200":
+    if not isinstance(payload, dict):
+        raise RuntimeError("استجابة البحث غير مفهومة")
+
+    api_code = payload.get("code")
+
+    if api_code is not None and str(api_code) != "200":
         raise RuntimeError(
-            "LangSearch رفض الطلب"
+            f"رفض LangSearch الطلب: {payload.get('message', 'خطأ غير معروف')}"
         )
 
-    return (
-        payload.get("data", {})
-        .get("webPages", {})
-        .get("value", [])
-    )
+    data = payload.get("data") or {}
+    webpages = data.get("webPages") or {}
+    results = webpages.get("value") or []
+
+    if not isinstance(results, list):
+        raise RuntimeError("تنسيق نتائج البحث غير صحيح")
+
+    return results
 
 
-def extract_invites(results):
+def extract_links(results):
     found = []
 
     for page in results:
         if not isinstance(page, dict):
             continue
 
-        text = " ".join([
-            str(page.get("name", "")),
-            str(page.get("url", "")),
-            str(page.get("snippet", "")),
-            str(page.get("text", "")),
+        searchable_text = " ".join([
+            str(page.get("name") or ""),
+            str(page.get("url") or ""),
+            str(page.get("snippet") or ""),
+            str(page.get("text") or ""),
+            " ".join(page.get("highlights") or [])
+            if isinstance(page.get("highlights"), list)
+            else ""
         ])
 
-        links = INVITE_PATTERN.findall(text)
+        for match in INVITE_PATTERN.finditer(searchable_text):
+            url = match.group(0).rstrip(".,;")
 
-        for link in links:
             found.append({
-                "url": link.rstrip(".,;)]}"),
+                "url": url,
                 "source": page.get("url", ""),
                 "source_title": page.get("name", "")
             })
@@ -177,22 +194,23 @@ def check_link(url):
             request,
             timeout=15
         ) as response:
+
             page = response.read(
-                200000
+                150000
             ).decode(
                 "utf-8",
                 errors="replace"
             )
 
-        if "whatsapp" in page.lower():
-            result["reason"] = (
-                "صفحة الدعوة استجابت، "
-                "لكن صلاحية الانضمام غير مؤكدة"
-            )
-        else:
-            result["reason"] = (
-                "تعذر إثبات صلاحية الدعوة"
-            )
+            if response.status == 200 and "whatsapp" in page.lower():
+                result["reason"] = (
+                    "صفحة الدعوة استجابت، "
+                    "لكن صلاحية الانضمام غير مؤكدة"
+                )
+            else:
+                result["reason"] = (
+                    "تعذر إثبات صلاحية الدعوة"
+                )
 
     except urllib.error.HTTPError as error:
         result["reason"] = (
@@ -208,8 +226,9 @@ def check_link(url):
 
 
 def main():
+    print("=" * 45)
     print("NEXORA SMART GROUP HUNTER")
-    print("=" * 40)
+    print("=" * 45)
 
     groups = load_groups()
 
@@ -220,16 +239,31 @@ def main():
     }
 
     discovered = []
+    search_errors = []
+
+    print("المجموعات الموجودة:", len(known_urls))
 
     for category, queries in CATEGORIES.items():
+
+        if len(discovered) >= MAX_NEW_PER_RUN:
+            break
+
         for query in queries:
-            print(f"\nبحث: {category}")
+
+            if len(discovered) >= MAX_NEW_PER_RUN:
+                break
+
+            print(f"\nالبحث في: {category}")
+            print("الاستعلام:", query)
 
             try:
-                pages = langsearch(query)
-                links = extract_invites(pages)
+                pages = search_web(query)
+                links = extract_links(pages)
+
+                added = 0
 
                 for item in links:
+
                     url = item["url"]
 
                     if url in known_urls:
@@ -238,8 +272,10 @@ def main():
                     known_urls.add(url)
 
                     discovered.append({
-                        "name": item["source_title"]
-                        or "مجموعة واتساب",
+                        "name": (
+                            item["source_title"]
+                            or f"مجموعة واتساب - {category}"
+                        ),
                         "url": url,
                         "category": category,
                         "source": item["source"],
@@ -247,30 +283,36 @@ def main():
                         "found_at": now()
                     })
 
-                print(
-                    f"نتائج البحث: {len(pages)}"
-                )
-                print(
-                    f"روابط جديدة: {len(links)}"
-                )
+                    added += 1
+
+                    if len(discovered) >= MAX_NEW_PER_RUN:
+                        break
+
+                print("صفحات البحث:", len(pages))
+                print("روابط جديدة:", added)
 
             except Exception as error:
-                print(
-                    "تعذر تنفيذ البحث:",
-                    type(error).__name__
+
+                message = (
+                    f"{category}: {type(error).__name__}"
                 )
 
-            time.sleep(1)
+                search_errors.append(message)
+
+                print("تعذر البحث:", message)
+
+            time.sleep(REQUEST_DELAY)
 
     groups.extend(discovered)
 
     save_json(INPUT_FILE, groups)
 
-    print("\nبدء فحص الروابط...")
+    print("\nبدء فحص جميع الروابط...")
 
     report = []
 
-    for group in groups:
+    for index, group in enumerate(groups, start=1):
+
         if not isinstance(group, dict):
             continue
 
@@ -299,18 +341,21 @@ def main():
         report.append(checked)
 
         print(
-            checked["name"],
-            ":",
-            checked["status"]
+            f"{index}. {checked['name']}: "
+            f"{checked['status']}"
         )
 
     save_json(REPORT_FILE, report)
 
-    print("\n" + "=" * 40)
+    print("\n" + "=" * 45)
     print("اكتمل تشغيل NEXORA")
-    print("الروابط الجديدة:", len(discovered))
-    print("إجمالي الروابط:", len(groups))
-    print("تقرير الفحص:", REPORT_FILE)
+    print("المجموعات الجديدة:", len(discovered))
+    print("إجمالي المجموعات:", len(groups))
+    print("نتائج الفحص:", len(report))
+    print("أخطاء البحث:", len(search_errors))
+    print("ملف البيانات:", INPUT_FILE)
+    print("ملف التقرير:", REPORT_FILE)
+    print("=" * 45)
 
 
 if __name__ == "__main__":
