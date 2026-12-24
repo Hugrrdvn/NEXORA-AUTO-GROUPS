@@ -30,4 +30,5 @@ jobs:
       - name: Run NEXORA
         env:
           NEOCITIES_API_KEY: ${{ secrets.NEOCITIES_API_KEY }}
+          LANGSEARCH_API_KEY: ${{ secrets.LANGSEARCH_API_KEY }}
         run: python main.py
